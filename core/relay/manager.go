@@ -574,8 +574,10 @@ func (m *Manager) Serve(ctx *schemas.BifrostContext, in Request) (*Result, *sche
 		Streams:    p.stream == streamOn,
 	}
 	req.ShadowRouteIDs = p.shadowIDs
+	// Looked up only when access needs it: a caller already allowed by the matched route pays nothing.
 	if p.statusJobID != "" {
-		req.JobRouteIDs = m.statusCheckRouteIDs(ctx, e, p.statusJobID, p.statusMatches)
+		jobID, matches := p.statusJobID, p.statusMatches
+		req.JobRouteIDs = sync.OnceValue(func() []string { return m.statusCheckRouteIDs(ctx, e, jobID, matches) })
 	}
 	if p.route != nil {
 		req.RouteID = p.route.id

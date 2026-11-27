@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -155,7 +156,50 @@ func TestStatusCheckCarriesJobRouteIDs(t *testing.T) {
 	require.Nil(t, bErr)
 	require.Len(t, pipeline.pre, 1)
 	assert.Empty(t, pipeline.pre[0].RouteID, "the status check matches no route")
-	assert.Equal(t, []string{startID}, pipeline.pre[0].JobRouteIDs)
+	require.NotNil(t, pipeline.pre[0].JobRouteIDs)
+	assert.Equal(t, []string{startID}, pipeline.pre[0].JobRouteIDs())
+}
+
+// TestStatusCheckResolvesJobRoutesLazily checks the start route of a status check is read only when
+// asked for and then once, however many callers ask, and that a call that is no status check has none.
+func TestStatusCheckResolvesJobRoutesLazily(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"RUNNING"}`)
+	}))
+	defer upstream.Close()
+	const startID = "cccccccc-0000-4000-8000-0000000000c1"
+	cfg := bearerConfig("jobs", upstream.URL)
+	cfg.Routes = []schemas.RelayRouteConfig{{
+		ID: startID, Method: "POST", Path: "/start",
+		Job: &schemas.RelayJobConfig{IDPath: "id", StatusPath: "status", Succeeded: []string{"DONE"}, Poll: schemas.RelayJobPoll{Method: "GET", Path: "/jobs/{{job.id}}"}},
+	}}
+	m, pipeline := newTestManager(t, cfg)
+	var lookups atomic.Int32
+	m.SetJobStartRouteLookup(func(context.Context, string, string, string) (string, error) {
+		lookups.Add(1)
+		return startID, nil
+	})
+
+	_, bErr := m.Serve(testCtx(t), Request{Endpoint: "jobs", Method: "GET", Path: "/jobs/j-1", Headers: map[string]string{}})
+	require.Nil(t, bErr)
+	resolve := pipeline.pre[len(pipeline.pre)-1].JobRouteIDs
+	require.NotNil(t, resolve)
+	assert.Zero(t, lookups.Load(), "nothing is read until access asks")
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			assert.Equal(t, []string{startID}, resolve())
+		}()
+	}
+	wg.Wait()
+	assert.EqualValues(t, 1, lookups.Load(), "the lookup runs once")
+
+	_, bErr = m.Serve(testCtx(t), Request{Endpoint: "jobs", Method: "POST", Path: "/start", Headers: map[string]string{}, Body: []byte(`{}`)})
+	require.Nil(t, bErr)
+	assert.Nil(t, pipeline.pre[len(pipeline.pre)-1].JobRouteIDs, "a call that is no status check has none")
 }
 
 // TestStatusCheckNamesTheRouteThatStartedTheJob checks a status check is attributed to the start
@@ -180,7 +224,7 @@ func TestStatusCheckNamesTheRouteThatStartedTheJob(t *testing.T) {
 	poll := func() []string {
 		_, bErr := m.Serve(testCtx(t), Request{Endpoint: "jobs", Method: "GET", Path: "/jobs/j-1", Headers: map[string]string{}})
 		require.Nil(t, bErr)
-		return pipeline.pre[len(pipeline.pre)-1].JobRouteIDs
+		return pipeline.pre[len(pipeline.pre)-1].JobRouteIDs()
 	}
 
 	assert.ElementsMatch(t, []string{startA, startB}, poll(), "without a recorded start route, every route sharing the template")

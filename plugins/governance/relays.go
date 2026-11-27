@@ -127,7 +127,8 @@ func (p *GovernancePlugin) ReportRelayUsage(ctx context.Context, report jobaccou
 
 // relayCallAllowed reports whether access allows this relay call: its matched route along with
 // every route a variant of its path would match, or for a status check on a job Bifrost started,
-// the route that started the job.
+// the route that started the job. That route is looked up only when the matched route does not
+// already allow the call.
 func relayCallAllowed(access schemas.Access, req *schemas.BifrostRelayRequest) bool {
 	allowed := access.IsRelayAllowed(req.RelayName, req.RouteID)
 	for _, routeID := range req.ShadowRouteIDs {
@@ -136,7 +137,10 @@ func relayCallAllowed(access schemas.Access, req *schemas.BifrostRelayRequest) b
 	if allowed {
 		return true
 	}
-	for _, routeID := range req.JobRouteIDs {
+	if req.JobRouteIDs == nil {
+		return false
+	}
+	for _, routeID := range req.JobRouteIDs() {
 		if access.IsRelayAllowed(req.RelayName, routeID) {
 			return true
 		}
