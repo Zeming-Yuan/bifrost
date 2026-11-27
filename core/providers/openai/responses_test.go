@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 func TestToOpenAIResponsesRequest_PreservesNamedOutputWithoutCallID(t *testing.T) {
@@ -3911,6 +3913,49 @@ func TestToOpenAIResponsesRequest_ContextManagement_ProviderGating(t *testing.T)
 			}
 		})
 	}
+}
+
+// TestOpenAIResponsesRetrieveAndDelete pins the OpenAI wire of the shared lifecycle
+// handlers: method, path, query and bearer auth out, and the parsed body or upstream error back.
+func TestOpenAIResponsesRetrieveAndDelete(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	received := make(chan string, 1)
+	go fasthttp.Serve(ln, func(ctx *fasthttp.RequestCtx) { //nolint:errcheck
+		received <- string(ctx.Method()) + " " + string(ctx.Request.Header.RequestURI()) + " " + string(ctx.Request.Header.Peek("Authorization"))
+		ctx.SetContentType("application/json")
+		switch {
+		case strings.HasSuffix(string(ctx.Path()), "/resp_missing"):
+			ctx.SetStatusCode(fasthttp.StatusNotFound)
+			ctx.SetBodyString(`{"error":{"message":"Response with id 'resp_missing' not found.","type":"invalid_request_error"}}`)
+		case string(ctx.Method()) == fasthttp.MethodDelete:
+			ctx.SetBodyString(`{"id":"resp_1","object":"response.deleted","deleted":true}`)
+		default:
+			ctx.SetBodyString(`{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-5","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`)
+		}
+	})
+	provider := &OpenAIProvider{client: &fasthttp.Client{}, networkConfig: schemas.NetworkConfig{BaseURL: "http://" + ln.Addr().String()}}
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-test")}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	retrieved, bifrostErr := provider.ResponsesRetrieve(ctx, key, &schemas.BifrostResponsesRetrieveRequest{ResponseID: "resp_1", Include: []string{"reasoning.encrypted_content"}})
+	require.Nil(t, bifrostErr)
+	require.Equal(t, "GET /v1/responses/resp_1?include=reasoning.encrypted_content Bearer sk-test", <-received)
+	require.Equal(t, "resp_1", *retrieved.ID)
+	require.Equal(t, 5, retrieved.Usage.TotalTokens)
+	require.Equal(t, schemas.OpenAI, retrieved.ExtraFields.Provider)
+
+	deleted, bifrostErr := provider.ResponsesDelete(ctx, key, &schemas.BifrostResponsesDeleteRequest{ResponseID: "resp_1"})
+	require.Nil(t, bifrostErr)
+	require.Equal(t, "DELETE /v1/responses/resp_1 Bearer sk-test", <-received)
+	require.True(t, deleted.Deleted)
+
+	_, bifrostErr = provider.ResponsesRetrieve(ctx, key, &schemas.BifrostResponsesRetrieveRequest{ResponseID: "resp_missing"})
+	<-received
+	require.NotNil(t, bifrostErr)
+	require.Equal(t, fasthttp.StatusNotFound, *bifrostErr.StatusCode)
+	require.Contains(t, bifrostErr.Error.Message, "not found")
 }
 
 func TestBuildResponsesRetrieveQuery_Stream(t *testing.T) {
